@@ -1340,6 +1340,7 @@ async function renderCardSound(refresh = false) {
   $("card_sound").checked = cfg.card_sound !== false;
   $("card-sound-opts").hidden = cfg.card_sound === false;
   $("card_sound_volume").value = cfg.card_sound_volume ?? 100;
+  $("card_sound_volume_v").textContent = `${cfg.card_sound_volume ?? 100}%`;
   const sel = $("card_sound_input");
   if (refresh || !sel.options.length) {
     let r = { inputs: [], status: "" };
@@ -1365,7 +1366,7 @@ async function renderCardSound(refresh = false) {
 }
 $("card_sound").addEventListener("change", (e) => { cfg.card_sound = e.target.checked; save(false); renderCardSound(); });
 $("card_sound_input").addEventListener("change", (e) => { cfg.card_sound_input = e.target.value; save(false); setTimeout(renderCardSound, 800); });
-$("card_sound_volume").addEventListener("input", (e) => { cfg.card_sound_volume = +e.target.value; save(false); });
+$("card_sound_volume").addEventListener("input", (e) => { cfg.card_sound_volume = +e.target.value; $("card_sound_volume_v").textContent = `${cfg.card_sound_volume}%`; save(false); });
 setInterval(() => { if (cfg && document.body.dataset.tab === "source") renderCardSound(); }, 1500);
 
 // Show on: the virtual camera
