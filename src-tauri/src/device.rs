@@ -345,6 +345,12 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
         // VI_TRANSLATOR_DEBUG: once a second, how fast frames come and where the time goes
         let debug = std::env::var_os("VI_TRANSLATOR_DEBUG").is_some();
         let mut st = DebugStats::new();
+        // The card's last frame that became a full frame, as the card sent it: a frame that is an exact
+        // copy of it (a 30 fps game sent at 60 Hz sends each frame twice; a menu or a pause sends the same
+        // one over and over) isn't converted and stored again. The reader then has nothing new to read
+        // and reads the frame it has at its own slower pace, so it doesn't read the same picture twice
+        // as fast as the card sends it: the same text at the same moment, for half the work or less.
+        let mut last_full: Vec<u8> = Vec::new();
         while !s2.load(Ordering::Relaxed) {
             let (mut flags, mut sample) = (0u32, None);
             // Read every frame the card sends (so the newest one is never stale); keep full frames at
@@ -388,7 +394,13 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                     let Ok(px) = copy_rows(&sample, w, h, 2) else { continue };
                     if full {
                         last = Instant::now();
-                        shared.put_full(w, h, crate::capture::yuy2_to_rgba(&px, w, h, color));
+                        if px != last_full {
+                            shared.put_full(w, h, crate::capture::yuy2_to_rgba(&px, w, h, color));
+                            last_full.clear();
+                            last_full.extend_from_slice(&px);
+                        } else if debug {
+                            st.copy();
+                        }
                     }
                     if preview {
                         // (a card running wider than the app's picture may be — 4K with the 4K picture
@@ -432,11 +444,17 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                     }
                     if full {
                         last = Instant::now();
-                        for p in px.chunks_exact_mut(4) {
-                            p.swap(0, 2); // BGRX -> RGBA
-                            p[3] = 255;
+                        if px != last_full {
+                            last_full.clear();
+                            last_full.extend_from_slice(&px);
+                            for p in px.chunks_exact_mut(4) {
+                                p.swap(0, 2); // BGRX -> RGBA
+                                p[3] = 255;
+                            }
+                            shared.put_full(w, h, px);
+                        } else if debug {
+                            st.copy();
                         }
-                        shared.put_full(w, h, px);
                     }
                 }
             }
