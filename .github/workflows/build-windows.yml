@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-windows
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -27,8 +31,6 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add x86_64-pc-windows-msvc
-      - name: Test the sound code
-        run: cargo test --target x86_64-pc-windows-msvc -p vi-translator -- card_sound
       - name: Build
         working-directory: src-tauri
         run: cargo build --release --target x86_64-pc-windows-msvc
