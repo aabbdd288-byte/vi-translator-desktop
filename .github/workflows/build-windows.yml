@@ -1,0 +1,44 @@
+# A Windows x64 build of this branch (the card's sound fix), as a downloadable artifact.
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      VIT_RELEASE: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+      - name: Test the sound code
+        run: cargo test --target x86_64-pc-windows-msvc -p vi-translator -- card_sound
+      - name: Build
+        working-directory: src-tauri
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Name the executable
+        run: |
+          mkdir -p out
+          cp target/x86_64-pc-windows-msvc/release/vi-translator.exe out/vi-translator-windows-x64-soundfix.exe
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vi-translator-windows-x64-soundfix
+          path: out/*
+          if-no-files-found: error
