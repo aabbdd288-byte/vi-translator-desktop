@@ -79,6 +79,15 @@ pub fn convert(input: &[f32], in_ch: usize, in_rate: u32, out_ch: usize, out_rat
     *phase -= frames as f64;
 }
 
+/// The booster's guard: above 100 % the card's sound is made louder, and its loudest moments are rounded
+/// off softly instead of cut flat (which crackles): what stays under 0.8 is untouched, and nothing goes
+/// past full scale.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn soft_limit(y: f32) -> f32 {
+    let a = y.abs();
+    if a <= 0.8 { y } else { y.signum() * (0.8 + 0.2 * ((a - 0.8) / 0.2).tanh()) }
+}
+
 pub fn run(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>) {
     let mut running: Option<(Want, platform::Playing)> = None;
     // how many checks in a row (half a second each) the card's sound has been silent, or hasn't come
@@ -89,7 +98,7 @@ pub fn run(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>) {
             c.window_title.strip_prefix(crate::device::PREFIX).filter(|_| c.card_sound).map(|card| Want {
                 card: card.to_string(),
                 input: c.card_sound_input.clone(),
-                volume: (c.card_sound_volume.min(100) as f32) / 100.0,
+                volume: (c.card_sound_volume.min(200) as f32) / 100.0,
             })
         };
         match (&want, &running) {
@@ -166,7 +175,7 @@ mod platform {
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-    use super::{Ring, convert};
+    use super::{Ring, convert, soft_limit};
 
     fn name_of(d: &cpal::Device) -> Option<String> {
         d.description().ok().map(|x| x.name().to_string())
@@ -287,7 +296,8 @@ mod platform {
                 primed = true;
             }
             for s in data.iter_mut() {
-                *s = if primed { r.buf.pop_front().map(|x| x * v).unwrap_or(0.0) } else { 0.0 };
+                // (boosted past 100 %: through the soft limiter, so it gets louder without crackling)
+                *s = if primed { r.buf.pop_front().map(|x| if v > 1.0 { soft_limit(x * v) } else { x * v }).unwrap_or(0.0) } else { 0.0 };
             }
             if primed {
                 c_out.1.fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -363,6 +373,17 @@ mod tests {
         assert_eq!(match_input("fifine Video Capture", "", &fifine).map(String::as_str), Some("Digital Audio Interface (fifine Audio Capture)"));
         assert_eq!(match_input("USB Video", "", &fifine), None, "one shared word (USB) isn't enough");
         assert_eq!(match_input("USB3.0 Capture", "Microphone (Realtek Audio)", &inputs).map(String::as_str), Some("Microphone (Realtek Audio)"));
+    }
+
+    #[test]
+    fn the_booster_never_goes_past_full_scale() {
+        assert_eq!(soft_limit(0.5), 0.5, "quiet sound untouched");
+        assert_eq!(soft_limit(-0.8), -0.8);
+        for x in [0.9f32, 1.0, 1.5, 2.0, 4.0] {
+            assert!(soft_limit(x) <= 1.0 && soft_limit(x) > 0.8, "{x}");
+            assert_eq!(soft_limit(-x), -soft_limit(x));
+        }
+        assert!(soft_limit(1.5) > soft_limit(1.0), "louder stays louder");
     }
 
     #[test]
