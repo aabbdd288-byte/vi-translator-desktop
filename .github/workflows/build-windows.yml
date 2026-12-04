@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-windows
+  group: build-windows-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

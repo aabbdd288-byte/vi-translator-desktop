@@ -80,18 +80,9 @@ fn load(dir: &Path, status: &dyn Fn(String)) -> Result<OAROCR> {
     let env = vi_translator_core::translate::ort_env()?;
     let _ = oar_ocr::core::inference::set_ort_environment(env.clone());
     let config = oar_ocr::domain::tasks::TextDetectionConfig { score_threshold: 0.2, box_threshold: 0.45, unclip_ratio: 1.4, max_candidates: 3000, ..Default::default() };
-    // (Windows: on the graphics chip through DirectML where the PC has one that takes it — an Intel Arc, Iris
-    // Xe, any DirectX 12 GPU — the processor left free and the laptop far cooler; the processor otherwise, as
-    // before. The choice is tried once here: a chip that can't run the models is never picked.)
-    #[cfg(windows)]
-    let session = oar_ocr::core::config::OrtSessionConfig::auto().resolve_auto();
-    #[cfg(not(windows))]
-    let session = oar_ocr::core::config::OrtSessionConfig::new();
-    let on_gpu = session.get_execution_providers().iter().any(|p| !matches!(p, oar_ocr::core::config::OrtExecutionProvider::CPU));
-    status(if on_gpu { "PaddleOCR: on the graphics chip (DirectML)".to_string() } else { "PaddleOCR: on the processor".to_string() });
     // (4 CPU threads, not every core: a pool of 23 threads per model, and a page is read in a few hundred ms anyway;
     // no memory planned per picture size: the sizes keep changing)
-    let session = session.with_intra_threads(4).with_inter_threads(1).with_memory_pattern(false);
+    let session = oar_ocr::core::config::OrtSessionConfig::new().with_intra_threads(4).with_inter_threads(1).with_memory_pattern(false);
     OAROCRBuilder::new(dir.join(FILES[0].0), dir.join(FILES[1].0), dir.join(FILES[2].0))
         .text_detection_config(config)
         .ort_session(session)
