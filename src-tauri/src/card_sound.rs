@@ -81,6 +81,8 @@ pub fn convert(input: &[f32], in_ch: usize, in_rate: u32, out_ch: usize, out_rat
 
 pub fn run(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>) {
     let mut running: Option<(Want, platform::Playing)> = None;
+    // how many checks in a row (half a second each) the card's sound has been silent, or hasn't come
+    let mut quiet = 0u32;
     loop {
         let want = {
             let c = cfg.lock().unwrap();
@@ -99,11 +101,22 @@ pub fn run(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>) {
             (Some(w), Some((r, p))) if r.card == w.card && r.input == w.input && p.alive() => {
                 if r.volume != w.volume {
                     p.set_volume(w.volume);
-                    running.as_mut().unwrap().0.volume = w.volume;
                 }
+                // say so when the card sends nothing, or only silence, for 3 s: the sound is lost
+                // before this app (the console's audio output, or the card's USB link), not in it
+                let (got, loudest) = p.take_level();
+                quiet = if got && loudest > 1.0e-4 { 0 } else { quiet + 1 };
+                let name = shared.sound_status.lock().unwrap().split_once('|').map(|(_, n)| n.to_string()).unwrap_or_default();
+                let what = if quiet < 6 { "playing" } else if got { "silent" } else { "nodata" };
+                let st = format!("{what}|{name}");
+                if *shared.sound_status.lock().unwrap() != st {
+                    *shared.sound_status.lock().unwrap() = st;
+                }
+                running.as_mut().unwrap().0.volume = w.volume;
             }
             (Some(w), _) => {
                 running = None;
+                quiet = 0;
                 let inputs = platform::inputs();
                 match match_input(&w.card, &w.input, &inputs) {
                     None => {
@@ -173,6 +186,8 @@ mod platform {
         _output: cpal::Stream,
         volume: Arc<AtomicU32>,
         failed: Arc<AtomicBool>,
+        /// the loudest input sample since the last look (f32 bits), and whether any came
+        level: Arc<(AtomicU32, AtomicBool)>,
         /// samples that came in from the card, and went out to the speakers (for `--test-sound`)
         pub counts: Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
     }
@@ -184,6 +199,16 @@ mod platform {
         pub fn set_volume(&self, v: f32) {
             self.volume.store(v.to_bits(), Ordering::Relaxed);
         }
+        /// Whether sound came in from the card since the last call, and how loud its loudest sample was.
+        pub fn take_level(&self) -> (bool, f32) {
+            let got = self.level.1.swap(false, Ordering::Relaxed);
+            (got, f32::from_bits(self.level.0.swap(0, Ordering::Relaxed)))
+        }
+    }
+
+    /// An error the stream goes on after (cpal reports these too): not a reason to rebuild it.
+    fn minor(e: &cpal::Error) -> bool {
+        matches!(e.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged)
     }
 
     pub fn play(name: &str, volume: f32) -> Result<Playing, String> {
@@ -205,11 +230,18 @@ mod platform {
 
         let counts = Arc::new((std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)));
         let (c_in, c_out) = (counts.clone(), counts.clone());
+        let level = Arc::new((AtomicU32::new(0), AtomicBool::new(false)));
+        let l_in = level.clone();
         let r_in = ring.clone();
         let mut state = (0.0f64, Vec::new(), Vec::new());
         let mut push = move |data: &[f32]| {
             let (phase, last, out) = &mut state;
             c_in.0.fetch_add(data.len() as u64, Ordering::Relaxed);
+            let loudest = data.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            if loudest > f32::from_bits(l_in.0.load(Ordering::Relaxed)) {
+                l_in.0.store(loudest.to_bits(), Ordering::Relaxed);
+            }
+            l_in.1.store(true, Ordering::Relaxed);
             out.clear();
             convert(data, in_ch, in_rate, out_ch, out_rate, phase, last, out);
             let mut r = r_in.lock().unwrap();
@@ -218,7 +250,13 @@ mod platform {
             r.buf.drain(..over - over % out_ch);
         };
         let f_in = failed.clone();
-        let on_err = move |_e: cpal::Error| f_in.store(true, Ordering::Relaxed);
+        // only an error that ends the stream restarts it: a glitch (Xrun: a USB capture card's sound
+        // skipping a beat) or a refused real-time priority leaves it playing
+        let on_err = move |e: cpal::Error| {
+            if !minor(&e) {
+                f_in.store(true, Ordering::Relaxed)
+            }
+        };
         let in_stream = match in_cfg.sample_format() {
             cpal::SampleFormat::F32 => input.build_input_stream(in_cfg.config(), move |d: &[f32], _: &_| push(d), on_err, None),
             cpal::SampleFormat::I16 => {
@@ -259,7 +297,11 @@ mod platform {
             }
         };
         let f_out = failed.clone();
-        let on_err_out = move |_e: cpal::Error| f_out.store(true, Ordering::Relaxed);
+        let on_err_out = move |e: cpal::Error| {
+            if !minor(&e) {
+                f_out.store(true, Ordering::Relaxed)
+            }
+        };
         let out_stream = match out_cfg.sample_format() {
             cpal::SampleFormat::F32 => output.build_output_stream(out_cfg.config(), move |d: &mut [f32], _: &_| pull(d), on_err_out, None),
             cpal::SampleFormat::I16 => {
@@ -282,7 +324,7 @@ mod platform {
         .map_err(|e| e.to_string())?;
         in_stream.play().map_err(|e| e.to_string())?;
         out_stream.play().map_err(|e| e.to_string())?;
-        Ok(Playing { _input: in_stream, _output: out_stream, volume: vol, failed, counts })
+        Ok(Playing { _input: in_stream, _output: out_stream, volume: vol, failed, level, counts })
     }
 }
 
@@ -297,6 +339,9 @@ mod platform {
             true
         }
         pub fn set_volume(&self, _v: f32) {}
+        pub fn take_level(&self) -> (bool, f32) {
+            (true, 1.0)
+        }
     }
     pub fn play(_name: &str, _volume: f32) -> Result<Playing, String> {
         Err("playing the card's sound isn't on Linux yet".into())
