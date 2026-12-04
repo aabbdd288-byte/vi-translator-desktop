@@ -103,7 +103,28 @@ fn format_score(w: u32, h: u32, fps: f64, compressed: bool, deep: bool, big: boo
     let area = (w as i64) * (h as i64);
     let most: i64 = if big { 3840 * 2160 } else { 1920 * 1080 };
     let size_score = if area <= most { area } else { most - (area - most) / 4 };
-    size_score * 1000 + (fps.min(60.0) * 10.0) as i64 + if deep { 0 } else { 6 } + if compressed { 0 } else { 3 }
+    // With the high-resolution picture on, the sharpest picture at the card's largest size: uncompressed
+    // (at a usable rate, 24 fps or more) before a compressed (MJPEG) one, even one with more frames — a
+    // 2K30 card sends 2560×1440 uncompressed at 30 fps, and MJPEG at that size only blurs it.
+    let sharp = if big && !compressed && !deep && fps >= 23.9 { 1000 } else { 0 };
+    size_score * 1000 + sharp + (fps.min(60.0) * 10.0) as i64 + if deep { 0 } else { 6 } + if compressed { 0 } else { 3 }
+}
+
+/// A format's name as the card sends it, and its frame rate: "YUY2 30 fps".
+fn format_name(t: &IMFMediaType) -> String {
+    let sub = unsafe { t.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
+    let name = [
+        (MFVideoFormat_YUY2, "YUY2"),
+        (MFVideoFormat_MJPG, "MJPEG"),
+        (MFVideoFormat_NV12, "NV12"),
+        (MFVideoFormat_RGB32, "RGB32"),
+        (MFVideoFormat_P010, "P010"),
+    ]
+    .iter()
+    .find(|(g, _)| *g == sub)
+    .map(|(_, n)| n.to_string())
+    .unwrap_or_else(|| "other".into());
+    format!("{name} {:.0} fps", fps_of(t))
 }
 
 /// A 10-bit (or deeper) format: HDR from a 4K card.
@@ -161,7 +182,7 @@ const NO_MORE: &str = "no more formats to try";
 /// Open the device: YUY2 frames as the card sends them, or else RGB32, in the format `pick` says
 /// (`rank`: 1920×1080 first — plenty for reading text, and what most cards stream — or with `big`,
 /// the 4K picture, its largest size up to 3840×2160). Also says the largest size the card offers.
-fn open(name: &str, pick: Pick, big: bool) -> Result<(IMFSourceReader, u32, u32, Out, (u32, u32))> {
+fn open(name: &str, pick: Pick, big: bool) -> Result<(IMFSourceReader, u32, u32, Out, (u32, u32), String)> {
     let act = devices()?
         .into_iter()
         .find(|(n, _)| n == name)
@@ -199,8 +220,9 @@ fn open(name: &str, pick: Pick, big: bool) -> Result<(IMFSourceReader, u32, u32,
         }
         let cur = reader.GetCurrentMediaType(STREAM)?;
         let (w, h) = size_of(&cur);
+        let fmt = format_name(&cur);
         if cur.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|g| g == MFVideoFormat_YUY2) && w > 0 && h > 0 && w % 2 == 0 {
-            return Ok((reader, w, h, Out::Yuy2(yuv_color(&cur, h)), largest));
+            return Ok((reader, w, h, Out::Yuy2(yuv_color(&cur, h)), largest, fmt));
         }
         let out = MFCreateMediaType()?;
         out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -212,17 +234,17 @@ fn open(name: &str, pick: Pick, big: bool) -> Result<(IMFSourceReader, u32, u32,
         if w == 0 || h == 0 {
             return Err(anyhow!("the device reports no picture size"));
         }
-        Ok((reader, w, h, Out::Rgb32, largest))
+        Ok((reader, w, h, Out::Rgb32, largest, fmt))
     }
 }
 
 /// The status while capturing: the size, and for a card that could send more than it does because
 /// the 4K picture is off, how to get its full size.
-fn capturing(name: &str, w: u32, h: u32, largest: (u32, u32), big: bool) -> String {
+fn capturing(name: &str, w: u32, h: u32, fmt: &str, largest: (u32, u32), big: bool) -> String {
     if !big && largest.1 > h && largest.1 > 1080 {
-        format!("Capturing device \"{name}\" ({w}×{h}; up to {}×{} with the 4K picture on)", largest.0, largest.1)
+        format!("Capturing device \"{name}\" ({w}×{h} {fmt}; up to {}×{} with the 4K picture on)", largest.0, largest.1)
     } else {
-        format!("Capturing device \"{name}\" ({w}×{h})")
+        format!("Capturing device \"{name}\" ({w}×{h} {fmt})")
     }
 }
 
@@ -312,11 +334,11 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
         let mut why = String::new();
         for pick in (0..TRIES).map(Pick::Best).chain([Pick::Current]) {
             match open(&name, pick, big) {
-                Ok((reader, w, h, out, largest)) => {
+                Ok((reader, w, h, out, largest, fmt)) => {
                     let (mut flags, mut sample) = (0u32, None);
                     match unsafe { reader.ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample)) } {
                         Ok(()) if flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0 => {
-                            opened = Some((reader, w, h, out, largest));
+                            opened = Some((reader, w, h, out, largest, fmt));
                             break;
                         }
                         Ok(()) => why = format!("flags {flags:#x}"),
@@ -328,7 +350,7 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                 Err(e) => why = format!("{e:#}"),
             }
         }
-        let Some((reader, mut w, mut h, mut out, largest)) = opened else {
+        let Some((reader, mut w, mut h, mut out, largest, fmt)) = opened else {
             if why.contains("0xC00D3704") {
                 why = "another app is using it (OBS's Video Capture Device keeps it to itself) — pick the card's OBS source (📺) instead".into();
             }
@@ -336,7 +358,7 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
             std::thread::sleep(Duration::from_secs(2)); // the manager retries after this
             return;
         };
-        *status.lock().unwrap() = capturing(&name, w, h, largest, big);
+        *status.lock().unwrap() = capturing(&name, w, h, &fmt, largest, big);
         if std::env::var_os("VI_TRANSLATOR_DEBUG").is_some() {
             eprintln!("[device] reading {w}x{h} as {out:?}");
         }
@@ -375,7 +397,7 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                 match current(&reader) {
                     Some(now) => {
                         (w, h, out) = now;
-                        *status.lock().unwrap() = capturing(&name, w, h, largest, big);
+                        *status.lock().unwrap() = capturing(&name, w, h, &fmt, largest, big);
                     }
                     None => {
                         *status.lock().unwrap() = format!("Capture device \"{name}\" changed its picture: opening it again");
@@ -556,15 +578,15 @@ mod tests {
     #[test]
     fn a_4k_card_runs_at_1080p_unless_the_4k_picture_is_on() {
         assert_eq!(order(&CARD_4K, false)[0], (1920, 1080, 60.0, false, false), "1080p60, uncompressed");
-        assert_eq!(order(&CARD_4K, true)[0], (3840, 2160, 60.0, true, false), "4K60 (MJPEG) over 4K30");
+        assert_eq!(order(&CARD_4K, true)[0], (3840, 2160, 30.0, false, false), "4K30 uncompressed over 4K60 MJPEG: the sharpest");
     }
 
     #[test]
     fn a_4k_card_whose_best_format_fails_stays_at_4k() {
-        // the next tries are 4K too (10-bit, then 30 fps), before any smaller size
+        // the next tries are 4K too (MJPEG, then 10-bit), before any smaller size
         let tried = order(&CARD_4K, true);
-        assert_eq!(tried[1], (3840, 2160, 60.0, false, true), "4K60 in 10-bit after 8-bit");
-        assert_eq!(tried[2], (3840, 2160, 30.0, false, false));
+        assert_eq!(tried[1], (3840, 2160, 60.0, true, false), "4K60 MJPEG after 4K uncompressed");
+        assert_eq!(tried[2], (3840, 2160, 60.0, false, true), "4K60 in 10-bit after 8-bit");
         assert_eq!(tried[3].1, 1440);
     }
 
@@ -590,14 +612,22 @@ mod tests {
     }
 
     #[test]
+    fn a_2k30_card_with_the_4k_picture_on_runs_at_2k_uncompressed() {
+        // a UGREEN 2K30 card: 2560×1440 in YUY2 and MJPEG at 30 fps, 1080p60 in both
+        let card = [(2560, 1440, 30.0, true, false), (2560, 1440, 30.0, false, false), (1920, 1080, 60.0, false, false), (1920, 1080, 60.0, true, false)];
+        assert_eq!(order(&card, true)[0], (2560, 1440, 30.0, false, false), "2K30 uncompressed");
+        assert_eq!(order(&card, false)[0], (1920, 1080, 60.0, false, false), "1080p60 uncompressed");
+    }
+
+    #[test]
     fn nothing_above_4k_is_preferred() {
         assert!(format_score(3840, 2160, 60.0, false, false, true) > format_score(7680, 4320, 60.0, false, false, true));
     }
 
     #[test]
     fn a_4k_card_at_1080p_says_how_to_get_4k() {
-        assert_eq!(capturing("4K X", 1920, 1080, (3840, 2160), false), "Capturing device \"4K X\" (1920×1080; up to 3840×2160 with the 4K picture on)");
-        assert_eq!(capturing("4K X", 3840, 2160, (3840, 2160), true), "Capturing device \"4K X\" (3840×2160)");
-        assert_eq!(capturing("HD60 X", 1920, 1080, (1920, 1080), false), "Capturing device \"HD60 X\" (1920×1080)");
+        assert_eq!(capturing("4K X", 1920, 1080, "YUY2 60 fps", (3840, 2160), false), "Capturing device \"4K X\" (1920×1080 YUY2 60 fps; up to 3840×2160 with the 4K picture on)");
+        assert_eq!(capturing("4K X", 3840, 2160, "YUY2 30 fps", (3840, 2160), true), "Capturing device \"4K X\" (3840×2160 YUY2 30 fps)");
+        assert_eq!(capturing("HD60 X", 1920, 1080, "YUY2 60 fps", (1920, 1080), false), "Capturing device \"HD60 X\" (1920×1080 YUY2 60 fps)");
     }
 }
