@@ -1355,6 +1355,8 @@ async function renderCardSound(refresh = false) {
   const [what, detail = ""] = st.split(/\|(.*)/s);
   const text = {
     playing: () => t("Playing the sound of \"{name}\".", { name: detail }),
+    silent: () => t("\"{name}\" sends only silence: check the console's audio output (HDMI, stereo / Linear PCM) and the card's USB port.", { name: detail }),
+    nodata: () => t("No sound is coming from \"{name}\": try the card in another USB port (USB 3), straight in, not through a hub.", { name: detail }),
     none: () => t("No sound input found for this capture card: pick it in the list."),
     missing: () => t("The sound input \"{name}\" isn't connected.", { name: detail }),
     error: () => t("The card's sound couldn't play: {e}", { e: detail }),
