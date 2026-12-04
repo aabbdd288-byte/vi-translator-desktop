@@ -6,4 +6,4 @@
 	url = https://github.com/Mbed-TLS/mbedtls.git
 [submodule "core"]
 	path = core
-	url = https://github.com/vi-translator/vi-translator-client-core.git
+	url = https://github.com/aabbdd288-byte/vi-translator-client-core.git
