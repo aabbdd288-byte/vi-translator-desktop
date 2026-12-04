@@ -321,12 +321,81 @@ impl DeviceCapture {
     }
 }
 
+/// A full frame for the converter: as the card sent it, to be made RGBA off the capture thread.
+enum Job {
+    Yuy2 { w: u32, h: u32, color: crate::capture::YuvColor, px: Vec<u8> },
+    Bgrx { w: u32, h: u32, px: Vec<u8> },
+}
+
+/// The converter's slot: the newest full frame waiting (an older one not taken yet is replaced: the
+/// reader wants the newest), and whether the capture has ended.
+type Slot = Arc<(std::sync::Mutex<(Option<Job>, bool)>, std::sync::Condvar)>;
+
+/// The converter thread: turns each full frame into RGBA and hands it to the reader, so the capture
+/// thread never waits on that work — it takes the card's next frame right away, and the picture
+/// keeps its pace when the processor is busy.
+fn converter(shared: Arc<Shared>) -> (Slot, JoinHandle<()>) {
+    let slot: Slot = Arc::new((std::sync::Mutex::new((None, false)), std::sync::Condvar::new()));
+    let s2 = slot.clone();
+    let handle = std::thread::spawn(move || {
+        let (m, cv) = &*s2;
+        loop {
+            let job = {
+                let mut g = m.lock().unwrap();
+                loop {
+                    if let Some(j) = g.0.take() {
+                        break j;
+                    }
+                    if g.1 {
+                        return;
+                    }
+                    g = cv.wait(g).unwrap();
+                }
+            };
+            match job {
+                Job::Yuy2 { w, h, color, px } => shared.put_full(w, h, crate::capture::yuy2_to_rgba(&px, w, h, color)),
+                Job::Bgrx { w, h, mut px } => {
+                    for p in px.chunks_exact_mut(4) {
+                        p.swap(0, 2); // BGRX -> RGBA
+                        p[3] = 255;
+                    }
+                    shared.put_full(w, h, px)
+                }
+            }
+        }
+    });
+    (slot, handle)
+}
+
+fn hand_over(slot: &Slot, job: Job) {
+    let (m, cv) = &**slot;
+    m.lock().unwrap().0 = Some(job);
+    cv.notify_one();
+}
+
+/// A frame's bytes as one number (every byte counts: a letter that changed changes it), far quicker
+/// than keeping the last frame and comparing it.
+fn frame_hash(px: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ px.len() as u64;
+    let mut chunks = px.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h.rotate_left(5) ^ v).wrapping_mul(0x51_7cc1_b727_220a_95);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7cc1_b727_220a_95);
+    }
+    h
+}
+
 /// Start reading `name` into `shared`. Its status gets "Capturing …" or the error.
 pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let handle = std::thread::spawn(move || {
         let status = &shared.status;
+        // (the picture first: see prio.rs)
+        crate::prio::picture_thread();
         init();
         // In its best formats first, each until one sends a frame; then (another app such as OBS has it
         // running in a format of its own) in whatever format it is already sending.
@@ -372,7 +441,8 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
         // one over and over) isn't converted and stored again. The reader then has nothing new to read
         // and reads the frame it has at its own slower pace, so it doesn't read the same picture twice
         // as fast as the card sends it: the same text at the same moment, for half the work or less.
-        let mut last_full: Vec<u8> = Vec::new();
+        let mut last_full: u64 = 0;
+        let (slot, conv) = converter(shared.clone());
         while !s2.load(Ordering::Relaxed) {
             let (mut flags, mut sample) = (0u32, None);
             // Read every frame the card sends (so the newest one is never stale); keep full frames at
@@ -416,10 +486,10 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                     let Ok(px) = copy_rows(&sample, w, h, 2) else { continue };
                     if full {
                         last = Instant::now();
-                        if px != last_full {
-                            shared.put_full(w, h, crate::capture::yuy2_to_rgba(&px, w, h, color));
-                            last_full.clear();
-                            last_full.extend_from_slice(&px);
+                        let hash = frame_hash(&px);
+                        if hash != last_full {
+                            last_full = hash;
+                            hand_over(&slot, Job::Yuy2 { w, h, color, px: px.clone() });
                         } else if debug {
                             st.copy();
                         }
@@ -431,7 +501,10 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                         // A game running slower than the console's 60 Hz output (30 fps) arrives as
                         // each frame twice: an exact copy of the last one sent isn't sent again (the
                         // window has it already). The next frame is looked at right away.
-                        let copy = shared.preview_yuv.lock().unwrap().as_ref().is_some_and(|(_, f)| f.w == w && f.h == h && f.data == px);
+                        // (the last frame taken out of the lock first: the window's reads of it never wait on
+                        // the comparison)
+                        let prev = shared.preview_yuv.lock().unwrap().as_ref().map(|(_, f)| f.clone());
+                        let copy = prev.is_some_and(|f| f.w == w && f.h == h && f.data == px);
                         if copy {
                             if debug {
                                 st.copy();
@@ -444,13 +517,14 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                     }
                 }
                 Out::Rgb32 => {
-                    let Ok(mut px) = copy_rows(&sample, w, h, 4) else { continue };
+                    let Ok(px) = copy_rows(&sample, w, h, 4) else { continue };
                     if preview && w % 2 == 0 && w <= crate::capture::preview_w() {
                         // (a card that sends MJPEG, decoded by Windows) as YUY2 for the window's GPU, full
                         // size: no JPEG on the way. An exact copy of the last frame isn't sent again.
                         // (Wider than the app's picture may be: made smaller, below.)
                         let yuy2 = crate::capture::bgrx_to_yuy2(&px, w, h);
-                        let copy = shared.preview_yuv.lock().unwrap().as_ref().is_some_and(|(_, f)| f.w == w && f.h == h && f.data == yuy2);
+                        let prev = shared.preview_yuv.lock().unwrap().as_ref().map(|(_, f)| f.clone());
+                        let copy = prev.is_some_and(|f| f.w == w && f.h == h && f.data == yuy2);
                         if copy {
                             if debug {
                                 st.copy();
@@ -466,14 +540,10 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                     }
                     if full {
                         last = Instant::now();
-                        if px != last_full {
-                            last_full.clear();
-                            last_full.extend_from_slice(&px);
-                            for p in px.chunks_exact_mut(4) {
-                                p.swap(0, 2); // BGRX -> RGBA
-                                p[3] = 255;
-                            }
-                            shared.put_full(w, h, px);
+                        let hash = frame_hash(&px);
+                        if hash != last_full {
+                            last_full = hash;
+                            hand_over(&slot, Job::Bgrx { w, h, px });
                         } else if debug {
                             st.copy();
                         }
@@ -484,6 +554,10 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
                 st.work(t_work.elapsed());
             }
         }
+        // (the converter ends with the capture)
+        slot.0.lock().unwrap().1 = true;
+        slot.1.notify_one();
+        let _ = conv.join();
     });
     DeviceCapture { stop, handle }
 }

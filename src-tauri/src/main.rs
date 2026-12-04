@@ -24,6 +24,7 @@ mod ocr_paddle;
 mod overlay;
 mod picture_find;
 mod preview_shot;
+mod prio;
 #[cfg(debug_assertions)]
 mod dev_debug;
 mod lan;
@@ -976,6 +977,8 @@ impl vi_translator_core::Sink for TauriSink {
 /// Reads every enabled area of the latest frame, waits for text to be stable, then queues it for
 /// translation (the core's reader: vi_translator_core::engine).
 fn ocr_loop(app: AppHandle, ctx: engine::Context, shared: Arc<Shared>) {
+    // (after the picture: see prio.rs)
+    prio::reading_thread();
     Ocr::init_thread();
     // (the game pages' reader: its models downloaded once, in the background)
     let app2 = app.clone();
@@ -2099,7 +2102,10 @@ fn main() {
             }
             {
                 let (h, c, u) = (app.handle().clone(), cfg.clone(), update.clone());
-                std::thread::spawn(move || updater::run(h, c, u));
+                std::thread::spawn(move || {
+                    prio::background_thread();
+                    updater::run(h, c, u)
+                });
             }
 
             {
@@ -2143,7 +2149,10 @@ fn main() {
             }
             {
                 let (k, c, m) = (sink.clone(), cfg.clone(), memory.clone());
-                std::thread::spawn(move || sync::run(k, c, m, paths()));
+                std::thread::spawn(move || {
+                    prio::background_thread();
+                    sync::run(k, c, m, paths())
+                });
             }
             Ok(())
         })

@@ -79,6 +79,8 @@ fn handle(app: &AppHandle, cfg: &Mutex<Config>, shared: &Shared, s: TcpStream, p
 /// (`application/x-yuy2`, size and colour standard in headers), which the window turns into colour
 /// on the GPU like OBS does: no encoding or decoding on the way.
 fn preview_frame(shared: &Shared, mut s: TcpStream, query: &str, origin: Option<&str>) {
+    // (the window's picture: before the reading and the rest, see prio.rs)
+    crate::prio::picture_thread();
     let after: u64 = query.split('&').find_map(|kv| kv.strip_prefix("after=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     // (the picture is for the app's own window: no other website may read it)
     let expose = match origin {
