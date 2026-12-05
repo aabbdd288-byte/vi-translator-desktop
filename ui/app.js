@@ -2533,7 +2533,51 @@ function yuvInit() {
   // one triangle that covers the canvas
   gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
     void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`));
-  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `#version 300 es
+  // (the shader that makes the frame smaller itself; should this GPU refuse it, the one before, full size)
+  let frag, simple = false;
+  try {
+    frag = sh(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    uniform highp sampler2D tex;
+    uniform int height;
+    uniform ivec2 src, dst; // the frame's size and the canvas's
+    uniform float yOff, yScale, cScale, kr, kgu, kgv, kb;
+    out vec4 color;
+    vec3 px(int x, int y) {
+      vec4 s = texelFetch(tex, ivec2(x >> 1, y), 0) * 255.0; // Y0 U Y1 V
+      float l = ((x & 1) == 0 ? s.r : s.b);
+      l = (l - yOff) * yScale;
+      float u = (s.g - 128.0) * cScale, v = (s.a - 128.0) * cScale;
+      return clamp(vec3(l + kr * v, l - kgu * u - kgv * v, l + kb * u) / 255.0, 0.0, 1.0);
+    }
+    void main() {
+      ivec2 p = ivec2(gl_FragCoord.xy);
+      int row = dst.y - 1 - p.y; // from the top
+      if (dst == src) { color = vec4(px(p.x, row), 1.0); return; }
+      // a canvas smaller than the frame: each of its pixels the average of the frame's pixels it covers
+      // (by how much of each it covers), like OBS's area scaling: thin letters stay whole and even
+      // instead of some pixels being skipped and the rest blurred by the screen
+      vec2 k = vec2(src) / vec2(dst);
+      vec2 a = vec2(p.x, row) * k, b = a + k;
+      vec3 sum = vec3(0.0);
+      float wsum = 0.0;
+      for (int j = 0; j < 5; j++) {
+        int y = int(floor(a.y)) + j;
+        if (float(y) >= b.y || y >= src.y) break;
+        float wy = min(b.y, float(y + 1)) - max(a.y, float(y));
+        for (int i = 0; i < 5; i++) {
+          int x = int(floor(a.x)) + i;
+          if (float(x) >= b.x || x >= src.x) break;
+          float w = wy * (min(b.x, float(x + 1)) - max(a.x, float(x)));
+          sum += px(x, y) * w;
+          wsum += w;
+        }
+      }
+      color = vec4(sum / max(wsum, 1e-6), 1.0);
+    }`);
+  } catch (e) {
+    stutterNote(`smaller-picture shader refused: ${e}`);
+    frag = sh(gl.FRAGMENT_SHADER, `#version 300 es
     precision highp float;
     uniform highp sampler2D tex;
     uniform int height;
@@ -2546,16 +2590,19 @@ function yuvInit() {
       y = (y - yOff) * yScale;
       float u = (s.g - 128.0) * cScale, v = (s.a - 128.0) * cScale;
       color = vec4(clamp(vec3(y + kr * v, y - kgu * u - kgv * v, y + kb * u) / 255.0, 0.0, 1.0), 1.0);
-    }`));
+    }`);
+    simple = true;
+  }
+  gl.attachShader(prog, frag);
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
   gl.useProgram(prog);
-  for (const n of ["tex", "height", "yOff", "yScale", "cScale", "kr", "kgu", "kgv", "kb"]) YUV.u[n] = gl.getUniformLocation(prog, n);
+  for (const n of ["tex", "height", "src", "dst", "yOff", "yScale", "cScale", "kr", "kgu", "kgv", "kb"]) YUV.u[n] = gl.getUniformLocation(prog, n);
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-  Object.assign(YUV, { gl, prog, tex, w: 0, h: 0 });
+  Object.assign(YUV, { gl, prog, tex, w: 0, h: 0, simple });
   return true;
 }
 /** Draw one YUY2 frame (`data`: w × h × 2 bytes). */
@@ -2564,13 +2611,25 @@ function yuvDraw(data, w, h, bt709, fullRange) {
   const gl = YUV.gl;
   const canvas = $("frame-gl");
   if (YUV.w !== w || YUV.h !== h) {
-    canvas.width = w;
-    canvas.height = h;
-    gl.viewport(0, 0, w, h);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w / 2, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
     Object.assign(YUV, { w, h });
   } else {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w / 2, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
+  }
+  // The canvas as many pixels as the screen shows it at (never more than the frame has): the frame is
+  // made smaller here, properly, rather than by the screen, which skips pixels of a 2K frame on a
+  // smaller picture and makes its letters look smeared.
+  const dpr = window.devicePixelRatio || 1;
+  const ow = shown.w && !YUV.simple ? Math.min(w, Math.round(shown.w * dpr)) : w;
+  const oh = shown.h && !YUV.simple ? Math.min(h, Math.round(shown.h * dpr)) : h;
+  if (canvas.width !== ow || canvas.height !== oh) {
+    canvas.width = ow;
+    canvas.height = oh;
+  }
+  gl.viewport(0, 0, ow, oh);
+  if (!YUV.simple) {
+    gl.uniform2i(YUV.u.src, w, h);
+    gl.uniform2i(YUV.u.dst, ow, oh);
   }
   const [kr, kgu, kgv, kb] = bt709 ? [1.5748, 0.1873, 0.4681, 1.8556] : [1.402, 0.3441, 0.7141, 1.772];
   const u = YUV.u;
