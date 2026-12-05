@@ -24,6 +24,9 @@ pub fn note(line: &str) {
         return;
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%H:%M:%S%.3f"));
+        // (UTC, to the millisecond)
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let (h, m, sec, milli) = ((ms / 3_600_000) % 24, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000);
+        let _ = writeln!(f, "{h:02}:{m:02}:{sec:02}.{milli:03} UTC {line}");
     }
 }
