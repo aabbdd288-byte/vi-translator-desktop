@@ -352,6 +352,7 @@ fn converter(shared: Arc<Shared>) -> (Slot, JoinHandle<()>) {
                     g = cv.wait(g).unwrap();
                 }
             };
+            let t = Instant::now();
             match job {
                 Job::Yuy2 { w, h, color, px } => shared.put_full(w, h, crate::capture::yuy2_to_rgba(&px, w, h, color)),
                 Job::Bgrx { w, h, mut px } => {
@@ -361,6 +362,9 @@ fn converter(shared: Arc<Shared>) -> (Slot, JoinHandle<()>) {
                     }
                     shared.put_full(w, h, px)
                 }
+            }
+            if t.elapsed() > Duration::from_millis(60) {
+                crate::stutter::note(&format!("[convert] {} ms turning one frame into colour", t.elapsed().as_millis()));
             }
         }
     });
@@ -452,6 +456,10 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
             let r = unsafe { reader.ReadSample(STREAM, 0, None, Some(&mut flags), Some(&mut stamp), Some(&mut sample)) };
             if debug {
                 st.frame(t_read.elapsed(), stamp);
+            }
+            let waited = t_read.elapsed();
+            if waited > Duration::from_millis(120) {
+                crate::stutter::note(&format!("[card] waited {} ms for the card's next frame", waited.as_millis()));
             }
             if r.is_err() || flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32 != 0 {
                 let why = match &r {
@@ -552,6 +560,10 @@ pub fn start(name: String, shared: Arc<Shared>, big: bool) -> DeviceCapture {
             }
             if debug {
                 st.work(t_work.elapsed());
+            }
+            let worked = t_work.elapsed();
+            if worked > Duration::from_millis(40) {
+                crate::stutter::note(&format!("[capture] {} ms on one frame (copy and hand over)", worked.as_millis()));
             }
         }
         // (the converter ends with the capture)

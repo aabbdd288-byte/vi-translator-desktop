@@ -2619,6 +2619,17 @@ setInterval(() => {
   badge.hidden = !streaming || !shownTimes.length;
   badge.textContent = `${shownTimes.length} fps`;
 }, 500);
+// The stutter log (Pictures\VI Translator\stutter-log.txt): each time the picture stood still for a
+// moment, how long and where the time went, so the cause can be found.
+const STUTTER = { lastShown: 0, lastTranslation: 0 };
+function stutterNote(line) { invoke("stutter_note", { line }).catch(() => {}); }
+try {
+  new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) {
+      if (e.duration >= 100) stutterNote(`window busy ${Math.round(e.duration)} ms (JavaScript long task; last translation ${Math.round(performance.now() - STUTTER.lastTranslation)} ms before)`);
+    }
+  }).observe({ entryTypes: ["longtask"] });
+} catch {}
 async function pullPreview(url, run) {
   const img = $("frame");
   const canvas = $("frame-gl");
@@ -2627,11 +2638,14 @@ async function pullPreview(url, run) {
   let first = true;
   while (run === pullRun) {
     try {
+      const t0 = performance.now();
       const r = await fetch(`${url}?after=${seq}`, { cache: "no-store" });
+      const t1 = performance.now();
       if (run !== pullRun) break;
       // 204: no new frame for a second (still picture, or window hidden); anything else is wrong
       // (another program on the port?): wait a moment rather than asking again at once
       if (r.status !== 200) {
+        if (r.status === 204) STUTTER.still = true;
         if (r.status !== 204) await new Promise((res) => setTimeout(res, 1000));
         continue;
       }
@@ -2640,9 +2654,16 @@ async function pullPreview(url, run) {
         const w = Number(r.headers.get("X-Width"));
         const h = Number(r.headers.get("X-Height"));
         const data = new Uint8Array(await r.arrayBuffer());
+        const t2 = performance.now();
         if (run !== pullRun) break;
         if (yuvDraw(data, w, h, r.headers.get("X-Matrix") !== "601", r.headers.get("X-Range") === "full")) {
           frameShown();
+          const t3 = performance.now();
+          if (STUTTER.lastShown && t3 - STUTTER.lastShown > 250) {
+            stutterNote(`picture stood ${Math.round(t3 - STUTTER.lastShown)} ms: waiting for the app's next frame ${Math.round(t1 - t0)} ms, receiving it ${Math.round(t2 - t1)} ms, drawing ${Math.round(t3 - t2)} ms, before asking ${Math.round(t0 - STUTTER.lastShown)} ms; frame ${seq}; last translation ${Math.round(t3 - STUTTER.lastTranslation)} ms before${STUTTER.still ? " (no new frame for a second: a still picture?)" : ""}`);
+          }
+          STUTTER.still = false;
+          STUTTER.lastShown = t3;
           canvas.hidden = false;
           img.hidden = true;
           if (first) { first = false; fitFrame(); }
@@ -2703,6 +2724,7 @@ listen("frame", (e) => {
 });
 
 listen("translation", (e) => {
+  STUTTER.lastTranslation = performance.now();
   if (!cfg) return; // (before the settings are loaded: right after a reload)
   const ev = e.payload;
   if (ev.error) return log(ev);
